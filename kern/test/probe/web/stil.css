@@ -1,0 +1,41 @@
+/* Vorläufiger Stil der Probe-Oberfläche: gerade genug, damit die Bausteine des Kerns bedienbar sind. Der echte Stil kommt mit der App. */
+@font-face { font-family: Manrope; src: url('./schrift/Manrope.woff2') format('woff2'); font-weight: 200 800; font-display: swap }
+:root { --grund: #EEF6F2; --text: #17352A; --leise: #4C6A5E; --linie: #B9CFC4; --held1: #1C6B3F; --auf-held: #fff; --akzent: #1C6B3F; --auf-akzent: #fff; --gefahr: #B3261E; color-scheme: light dark }
+@media (prefers-color-scheme: dark) { :root { --grund: #0F1D17; --text: #E6F2EB; --leise: #A9C2B5; --linie: #35503F; --held1: #124A2B; --akzent: #8FD9AC; --auf-akzent: #08210F; --gefahr: #FFB4AB } }
+* { box-sizing: border-box }
+html, body { margin: 0; height: 100%; overflow: hidden; overscroll-behavior: none }
+body { font: 500 17px/1.45 Manrope, system-ui, sans-serif; color: var(--text); background: var(--grund) }
+#app { display: flex; flex-direction: column; height: min(100lvh, calc(100dvh + env(safe-area-inset-top))) }
+.kopfzeile { display: flex; align-items: center; gap: 8px; min-height: 52px; padding: env(safe-area-inset-top) 16px 0; background: var(--held1); color: var(--auf-held) }
+.kopf-rechts { margin-left: auto; display: flex; gap: 8px; align-items: center }
+.seite { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior-y: none; display: flex; flex-direction: column }
+.buehne { position: relative; padding: 16px 16px 28px; background: var(--held1); color: var(--auf-held) }
+.landschaft { width: 100%; height: 160px; display: block }
+.ansage { font-size: 28px; margin: 4px 0; font-weight: 700 }
+.frage { font-size: 17px; margin: 0; font-weight: 600 }
+.weiteres { padding: 20px 16px; display: grid; gap: 24px }
+.gruppe-eng { display: grid; gap: 12px }
+.kapitel { font-size: 20px; margin: 0 }
+.leise { color: var(--leise) } .buehne .leise, .kopfzeile .leise { color: inherit }
+.klein, small { font-size: 14px }
+small { display: block; color: var(--leise) }
+.posten, .eintraege { list-style: none; margin: 0; padding: 0 }
+.posten > li > *, .eintraege > li { display: flex; align-items: center; justify-content: space-between; gap: 12px; width: 100%; min-height: 48px; padding: 8px 0; border: 0; border-bottom: 1px solid var(--linie); background: none; color: inherit; font: inherit; text-align: left; text-decoration: none }
+.feld { display: grid; gap: 4px } .feld input, .feld select, .feld textarea { font: inherit; min-height: 48px; padding: 8px 12px; border: 1px solid var(--leise); border-radius: 10px; background: transparent; color: inherit; width: 100% }
+.daumen { position: sticky; bottom: 0; margin-top: auto; padding: 12px 16px; background: var(--grund); display: grid; gap: 8px }
+.hauptknopf, .nebenknopf, .stillknopf { font: inherit; font-weight: 700; min-height: 48px; padding: 8px 16px; border-radius: 12px; border: 1px solid var(--akzent); background: none; color: inherit; text-align: center; text-decoration: none; cursor: pointer }
+.hauptknopf { background: var(--akzent); color: var(--auf-akzent) } .stillknopf { border-color: transparent } .gefahr { color: var(--gefahr) }
+.textknopf { font: inherit; background: none; border: 0; color: inherit; text-decoration: underline; min-height: 44px }
+.tippfeld { display: inline-grid; place-items: center; min-width: 44px; min-height: 44px; background: none; border: 0; color: inherit }
+.symbol { width: 24px; height: 24px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round }
+.fussleiste { display: flex; border-top: 1px solid var(--linie); padding-bottom: env(safe-area-inset-bottom) }
+.fussleiste a { flex: 1; display: grid; justify-items: center; padding: 8px 0; min-height: 52px; color: var(--leise); font-size: 13px; text-decoration: none } .fussleiste a[aria-current] { color: var(--akzent); font-weight: 700 }
+[data-leiste=aus] .fussleiste { display: none }
+.blatt { width: min(560px, 100%); max-height: 90dvh; margin: auto auto 0; border: 0; border-radius: 20px 20px 0 0; padding: 16px; background: var(--grund); color: inherit } .blatt::backdrop { background: rgb(0 0 0 / .5) }
+.blatt-kopf { display: flex; justify-content: space-between; align-items: center } .blatt-kopf h2 { margin: 0; outline: 0 } .blatt-inhalt { overflow: auto; display: grid; gap: 12px } .blatt-fuss { display: grid; gap: 8px; margin-top: 16px }
+.streifen { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 8px 16px; background: var(--text); color: var(--grund) }
+.meldung { display: flex; gap: 8px; margin: 0 } .meldung-fehler { color: var(--gefahr) }
+.qr { width: 220px; max-width: 100%; display: block } .codes { columns: 2; font-size: 14px } .codetext { overflow-wrap: anywhere }
+.lizenztext { white-space: pre-wrap; font-size: 13px } .laden { padding: 24px 16px }
+.nur-vorleser { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%) }
+[hidden] { display: none }

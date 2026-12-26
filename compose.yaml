@@ -1,0 +1,133 @@
+# Tellersthenic: eine Compose-Datei mit Webapp/Server und PostgreSQL (Docker Compose ab 2.23.1).
+# Vor dem ersten Start: Dateien db_passwort.txt und geheim_schluessel.txt mit je einem langen Zufallswert anlegen. Compose
+# hängt sie mit Besitzer und Rechten vom Rechner ein, der Dienst tellersthenic liest sie als UID 1000:
+#   openssl rand -base64 32 > db_passwort.txt
+#   openssl rand -base64 32 > geheim_schluessel.txt
+#   chmod 400 db_passwort.txt geheim_schluessel.txt
+#   sudo chown 1000:1000 db_passwort.txt geheim_schluessel.txt
+# Dann APP_URL, APP_ADMIN_NAME und APP_PROXY anpassen. Das einmalige Admin-Passwort (gilt 72 Stunden) steht danach im Log:
+# docker compose logs tellersthenic
+name: tellersthenic
+
+services:
+  tellersthenic:
+    image: ghcr.io/hozwei/tellersthenic:latest
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      # Nur für den Reverse Proxy auf diesem Rechner. Läuft der Proxy auf einem anderen Rechner: "8080:8080" und eine
+      # Firewall, die nur den Proxy durchlässt; APP_PROXY nimmt dann ohnehin nur Anfragen vom Proxy an. Läuft der Proxy
+      # selbst als Container: gemeinsames Netz statt Port (README.md, „Proxy als Container“).
+      - "127.0.0.1:8080:8080"
+    environment:
+      APP_URL: https://essen.example.org          # öffentliche Adresse (HTTPS über einen Reverse Proxy)
+      APP_ADMIN_NAME: vorname                     # erster Admin (eigener Name, nicht „admin“), wird beim ersten Start angelegt
+      APP_PROXY: 172.16.0.0/12                    # Adresse oder Netz des Reverse Proxys (Proxy auf diesem Rechner: Netz der Docker-Bridges)
+      APP_DB_PASSWORT_DATEI: /run/secrets/db_passwort
+      # Hauptschlüssel für alles Verschlüsselte in der Datenbank, etwa die Schlüssel des zweiten Faktors. Pflicht; getrennt von
+      # den Sicherungen aufbewahren: Ohne ihn sind sie nur zum Teil brauchbar, mit ihm zusammen verraten sie alles
+      APP_GEHEIM_SCHLUESSEL_DATEI: /run/secrets/geheim_schluessel
+      # Zeitzone für die nächtlichen Läufe und dafür, wann ein Tag beginnt; sie gilt auch für die Verbindung zur Datenbank
+      TZ: Europe/Berlin
+      # APP_SICHERUNG_UHRZEIT: "03:15"
+      # APP_SICHERUNG_ANZAHL: "14"
+      # Kontakt, den fremde Dienste sehen, wenn die App sie anspricht (E-Mail oder https-Adresse; Vorgabe: die Adresse des Repos):
+      # APP_KONTAKT: post@example.org
+      # Weitere Netze, die die App nie anspricht, etwa der eigene öffentliche IPv6-Bereich (private Netze sind immer gesperrt):
+      # APP_AUSGANG_GESPERRT: 2001:db8:1234::/48
+      # Anmeldung über Nextcloud oder einen anderen OpenID-Connect-Anbieter:
+      # APP_OIDC_AUSSTELLER: https://cloud.example.org
+      # APP_OIDC_CLIENT_ID: tellersthenic
+      # APP_OIDC_CLIENT_SECRET_DATEI: /run/secrets/oidc_secret
+      # APP_OIDC_GRUPPE: essen
+      # APP_OIDC_NAME: Nextcloud
+    secrets:
+      - db_passwort
+      - geheim_schluessel
+      # - oidc_secret                            # mit OIDC (und unten bei secrets: oidc_secret einkommentieren)
+    volumes:
+      - sicherung:/sicherung
+    networks:
+      - intern
+      - aussen
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 1g
+    pids_limit: 256
+    # Log begrenzen (das einmalige Admin-Passwort steht darin, bis es herausrotiert)
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  db:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    # Fehler ohne DETAIL protokollieren: sonst stehen abgelehnte Zeilen (Notizen, Hashes) im Log der Datenbank
+    command: ["postgres", "-c", "log_error_verbosity=terse"]
+    environment:
+      POSTGRES_DB: tellersthenic
+      # Superuser „postgres“ nur für die Einrichtung; danach ohne Passwort, also nur im Container erreichbar.
+      # Die App arbeitet mit der Rolle „tellersthenic“ ohne Superuser-Rechte (Skript db_rolle unten).
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_passwort
+    secrets:
+      - db_passwort
+    configs:
+      - source: db_rolle
+        target: /docker-entrypoint-initdb.d/10-rolle.sh
+        mode: 0555
+    volumes:
+      - db-daten:/var/lib/postgresql
+    networks:
+      - intern
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tellersthenic -d tellersthenic"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+networks:
+  intern:
+    internal: true        # Datenbank ohne Weg nach außen
+  aussen: {}
+
+configs:
+  db_rolle:
+    content: |
+      #!/bin/sh
+      # Läuft nur beim ersten Start der Datenbank (leeres Volume), als Benutzer postgres (UID 70). Das Passwort hat der
+      # Einstieg des Image vorher als root aus POSTGRES_PASSWORD_FILE gelesen und als POSTGRES_PASSWORD weitergegeben;
+      # die Secret-Datei selbst darf für postgres unlesbar sein.
+      set -e
+      if [ -z "$$POSTGRES_PASSWORD" ]; then echo "10-rolle.sh: POSTGRES_PASSWORD ist leer" >&2; exit 1; fi
+      psql -v ON_ERROR_STOP=1 --username postgres --dbname tellersthenic -v pw="$$POSTGRES_PASSWORD" <<'SQL'
+      CREATE ROLE tellersthenic LOGIN PASSWORD :'pw' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION;
+      ALTER DATABASE tellersthenic OWNER TO tellersthenic;
+      ALTER SCHEMA public OWNER TO tellersthenic;
+      ALTER ROLE postgres PASSWORD NULL;
+      SQL
+
+secrets:
+  db_passwort:
+    file: ./db_passwort.txt
+  geheim_schluessel:
+    file: ./geheim_schluessel.txt
+  # oidc_secret:
+  #   file: ./oidc_secret.txt
+
+volumes:
+  db-daten:
+  sicherung:

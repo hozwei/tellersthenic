@@ -1,0 +1,324 @@
+# Tests gegen PostgreSQL 18, Abhängigkeiten, Code-Analyse; danach (nur main und Tags vX.Y.Z bzw. vX.Y.Z-…) das Image,
+# in Schritten mit getrennten Rechten:
+#   vorbereiten       Name, Tags und Labels (nur Lesen)
+#   bauen-amd64/-arm64  je Plattform auf einem Runner dieser Plattform, ohne Emulation (plattform.yml), nur unter dem
+#                     Digest abgelegt, ohne Tag (packages: write)
+#   zusammenfuehren   setzt beide zu einem Index zusammen und legt ihn ebenfalls nur unter seinem Digest ab
+#   scannen           Trivy je Plattform; rauchtest: compose.yaml mit genau diesem Digest auf amd64 und arm64 starten,
+#                     anmelden, Haushalt anlegen, sichern und zurückspielen (beide nur packages: read)
+#   veroeffentlichen  signiert den Digest samt jeder Plattform (cosign) und setzt erst danach die Tags auf ihn:
+#                     v1.4.2 → 1.4.2, 1.4 und latest (nur die höchste Version); v1.5.0-rc.1 → 1.5.0-rc.1; main → main
+# Actions sind über SHA gepinnt (Kommentar: Version), die Images der Bauwerkzeuge über ihren Digest.
+name: CI
+on:
+  push:
+    branches: ["**"]
+    tags: ["v[0-9]+.[0-9]+.[0-9]+", "v[0-9]+.[0-9]+.[0-9]+-*"]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  # Je Branch nur der neueste Lauf (ein älterer setzt main nicht zurück); Läufe für denselben Tag warten aufeinander.
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ startsWith(github.ref, 'refs/heads/') }}
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_PASSWORD: test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      APP_TEST_DB_HOST: 127.0.0.1
+      APP_TEST_DB_PORT: "5432"
+      APP_TEST_DB_BENUTZER: postgres
+      APP_TEST_DB_PASSWORT: test
+      APP_PG_BIN: /usr/lib/postgresql/18/bin
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+          cache: npm
+      - name: pg_dump, pg_restore, psql 18 aus den Paketen des PostgreSQL-Projekts
+        run: |
+          sudo apt-get install -y postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y postgresql-client-18
+      - run: npm ci
+      - name: Bekannte Lücken in Laufzeit-Abhängigkeiten
+        run: npm audit --omit=dev --audit-level=moderate
+      - name: Typprüfung (JSDoc, tsc --noEmit)
+        run: npm run typen
+      - run: npm test
+
+  codeql:
+    runs-on: ubuntu-latest
+    permissions:
+      security-events: write
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          languages: javascript-typescript
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+
+  vorbereiten:
+    needs: [tests, codeql]
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      bild: ${{ steps.version.outputs.bild }}
+      tags: ${{ steps.meta.outputs.tags }}
+      labels: ${{ steps.meta.outputs.labels }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Name des Image, Tag und Version prüfen
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Image-Namen nur in Kleinbuchstaben (Konten mit Großbuchstaben, z. B. in einem Fork)
+          echo "bild=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/tellersthenic" >> "$GITHUB_OUTPUT"
+          latest=false
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            semver='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$'
+            if ! [[ $GITHUB_REF_NAME =~ $semver ]]; then
+              echo "::error::Tag $GITHUB_REF_NAME ist keine Version (vX.Y.Z oder vX.Y.Z-…)"; exit 1
+            fi
+            version=$(jq -r .version package.json)
+            if [ "${GITHUB_REF_NAME#v}" != "$version" ]; then
+              echo "::error::Tag $GITHUB_REF_NAME passt nicht zur Version in package.json ($version)"; exit 1
+            fi
+            # latest nur für die höchste Version ohne Zusatz; ein späterer Tag einer älteren Reihe lässt latest stehen
+            if [[ $version != *-* ]]; then
+              hoechste=$(gh api --paginate "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v" --jq '.[].ref' \
+                | sed -nE 's#^refs/tags/v([0-9]+\.[0-9]+\.[0-9]+)$#\1#p' | sort -V | tail -n 1)
+              if [ "$hoechste" = "$version" ]; then latest=true; fi
+            fi
+          fi
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ steps.version.outputs.bild }}
+          flavor: latest=${{ steps.version.outputs.latest }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=ref,event=branch
+
+  bauen-amd64:
+    needs: vorbereiten
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/plattform.yml
+    with:
+      plattform: linux/amd64
+      runner: ubuntu-24.04
+      bild: ${{ needs.vorbereiten.outputs.bild }}
+      labels: ${{ needs.vorbereiten.outputs.labels }}
+
+  bauen-arm64:
+    needs: vorbereiten
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/plattform.yml
+    with:
+      plattform: linux/arm64
+      runner: ubuntu-24.04-arm
+      bild: ${{ needs.vorbereiten.outputs.bild }}
+      labels: ${{ needs.vorbereiten.outputs.labels }}
+
+  zusammenfuehren:
+    needs: [vorbereiten, bauen-amd64, bauen-arm64]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      bild: ${{ needs.vorbereiten.outputs.bild }}
+      digest: ${{ steps.index.outputs.digest }}
+      tags: ${{ needs.vorbereiten.outputs.tags }}
+    env:
+      BILD: ${{ needs.vorbereiten.outputs.bild }}
+      AMD64: ${{ needs.bauen-amd64.outputs.digest }}
+      ARM64: ${{ needs.bauen-arm64.outputs.digest }}
+    steps:
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Index aus beiden Plattformen nur unter seinem Digest ablegen (ohne Tag)
+        id: index
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for d in "$AMD64" "$ARM64"; do
+            if ! [[ $d =~ ^sha256:[0-9a-f]{64}$ ]]; then echo "::error::Digest fehlt: $d"; exit 1; fi
+          done
+          # imagetools setzt die Manifeste beider Indizes (Plattform, SBOM, Herkunftsnachweis) zu einem Index zusammen;
+          # mit --dry-run nur als Datei, damit kein Tag entsteht. Abgelegt wird genau diese Datei unter ihrem Digest.
+          docker buildx imagetools create --dry-run "$BILD@$AMD64" "$BILD@$ARM64" > index.json
+          jq -e '.mediaType == "application/vnd.oci.image.index.v1+json"
+            and ([.manifests[] | select(.platform.os == "linux") | .platform.architecture] | sort) == ["amd64", "arm64"]
+            and ([.manifests[] | select(.annotations["vnd.docker.reference.type"] == "attestation-manifest")] | length) == 2' index.json > /dev/null \
+            || { echo "::error::Index unvollständig"; cat index.json; exit 1; }
+          digest="sha256:$(sha256sum index.json | cut -d' ' -f1)"
+          repo="${BILD#ghcr.io/}"
+          token=$(curl -fsS -u "${GITHUB_ACTOR}:${GH_TOKEN}" "https://ghcr.io/token?service=ghcr.io&scope=repository:${repo}:pull,push" | jq -r .token)
+          if [ -z "$token" ] || [ "$token" = null ]; then echo "::error::kein Token für ghcr.io"; exit 1; fi
+          curl -fsS -X PUT -H "Authorization: Bearer $token" -H "Content-Type: application/vnd.oci.image.index.v1+json" \
+            --data-binary @index.json "https://ghcr.io/v2/${repo}/manifests/${digest}" > /dev/null
+          # Zurücklesen: derselbe Digest, beide Plattformen
+          ist=$(docker buildx imagetools inspect --format '{{json .Manifest}}' "$BILD@$digest" | jq -r .digest)
+          if [ "$ist" != "$digest" ]; then echo "::error::abgelegt $ist statt $digest"; exit 1; fi
+          docker buildx imagetools inspect "$BILD@$digest"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+  scannen:
+    needs: zusammenfuehren
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    env:
+      BILD: ${{ needs.zusammenfuehren.outputs.bild }}
+      DIGEST: ${{ needs.zusammenfuehren.outputs.digest }}
+    steps:
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Scan amd64
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_PLATFORM: linux/amd64
+        with:
+          image-ref: ${{ env.BILD }}@${{ env.DIGEST }}
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+      - name: Scan arm64
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_PLATFORM: linux/arm64
+        with:
+          image-ref: ${{ env.BILD }}@${{ env.DIGEST }}
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+
+  rauchtest:
+    needs: zusammenfuehren
+    # auf beiden Plattformen: compose wählt das Image der Plattform des Runners
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read
+    env:
+      BILD: ${{ needs.zusammenfuehren.outputs.bild }}
+      DIGEST: ${{ needs.zusammenfuehren.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: compose.yaml wie in der Installation starten
+        run: |
+          docker compose version
+          # Secrets wie im Schnellstart der README; das Image kommt über eine Überlagerung als genau dieser Digest
+          openssl rand -base64 32 > db_passwort.txt
+          openssl rand -base64 32 > geheim_schluessel.txt
+          chmod 400 db_passwort.txt geheim_schluessel.txt
+          sudo chown 1000:1000 db_passwort.txt geheim_schluessel.txt
+          printf 'services:\n  tellersthenic:\n    image: %s@%s\n' "$BILD" "$DIGEST" > compose.override.yaml
+          docker compose up -d --wait --wait-timeout 300
+          curl -fsS --retry 5 --retry-all-errors http://127.0.0.1:8080/api/v1/gesundheit
+      - name: Anmelden, Haushalt und Angaben anlegen
+        run: |
+          APP_ADMIN_PASSWORT=$(docker compose logs --no-log-prefix tellersthenic | sed -nE 's/.*Einmaliges Passwort: ([^ ]+) .*/\1/p')
+          if [ -z "$APP_ADMIN_PASSWORT" ]; then echo "::error::kein Einmalpasswort im Log"; exit 1; fi
+          echo "::add-mask::$APP_ADMIN_PASSWORT"
+          export APP_ADMIN_PASSWORT
+          node werkzeuge/rauchtest.mjs vorher
+      - name: Sichern, weiter ändern, zurückspielen mit der Rolle tellersthenic
+        run: |
+          name=$(docker compose exec -T tellersthenic tellersthenic sichern)
+          case "$name" in hand-*.dump) ;; *) echo "::error::tellersthenic sichern meldete: $name"; exit 1 ;; esac
+          node werkzeuge/rauchtest.mjs aendern
+          docker compose stop tellersthenic
+          docker compose run --rm -T tellersthenic tellersthenic wiederherstellen "$name"
+          docker compose up -d --wait --wait-timeout 300 tellersthenic
+          node werkzeuge/rauchtest.mjs nachher
+          docker compose exec -T tellersthenic tellersthenic sicherungen
+      - name: Log bei Fehler
+        if: failure()
+        run: docker compose logs --no-color
+      - name: Aufräumen
+        if: always()
+        run: docker compose down -v
+
+  veroeffentlichen:
+    needs: [zusammenfuehren, scannen, rauchtest]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    env:
+      BILD: ${{ needs.zusammenfuehren.outputs.bild }}
+      DIGEST: ${{ needs.zusammenfuehren.outputs.digest }}
+      TAGS: ${{ needs.zusammenfuehren.outputs.tags }}
+    steps:
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Signieren (Index und jede Plattform), dann prüfen
+        run: |
+          cosign sign --yes --recursive "${BILD}@${DIGEST}"
+          cosign verify "${BILD}@${DIGEST}" --certificate-identity "https://github.com/${GITHUB_WORKFLOW_REF}" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null
+      - name: Tags auf denselben Digest
+        run: |
+          args=(); for t in $TAGS; do args+=(-t "$t"); done
+          if [ ${#args[@]} -eq 0 ]; then echo "::error::keine Tags"; exit 1; fi
+          docker buildx imagetools create "${args[@]}" "${BILD}@${DIGEST}"
+          # Ein einzelner Index als Quelle bleibt unverändert: Jeder Tag zeigt auf den geprüften und signierten Digest.
+          for t in $TAGS; do
+            ist=$(docker buildx imagetools inspect --format '{{json .Manifest}}' "$t" | jq -r .digest)
+            if [ "$ist" != "$DIGEST" ]; then echo "::error::$t zeigt auf $ist statt $DIGEST"; exit 1; fi
+          done

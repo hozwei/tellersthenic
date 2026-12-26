@@ -1,0 +1,37 @@
+{
+  "name": "tellersthenic",
+  "version": "0.1.0",
+  "description": "Offene Plattform für Ernährung und Gesundheit",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=26"
+  },
+  "scripts": {
+    "bauen": "node web/bauen.mjs",
+    "start": "node server/start.js",
+    "probe:web": "node kern/test/probe/bauen.mjs",
+    "probe": "node kern/test/probe/server/start.js",
+    "test": "node kern/test/probe/bauen.mjs && node web/bauen.mjs && node --test --test-concurrency=1 --test-timeout=600000 \"kern/test/*.test.js\" \"test/*.test.js\"",
+    "typen": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@fastify/cookie": "11.1.6",
+    "@fastify/helmet": "13.2.1",
+    "@fastify/rate-limit": "11.3.1",
+    "@fastify/static": "11.0.0",
+    "fastify": "5.12.10",
+    "openid-client": "6.9.1",
+    "pg": "8.23.1",
+    "preact": "11.3.0",
+    "qrcode-generator": "2.0.4"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.12",
+    "@types/pg": "8.23.1",
+    "esbuild": "0.28.2",
+    "oidc-provider": "9.16.2",
+    "typescript": "7.1.2"
+  }
+}

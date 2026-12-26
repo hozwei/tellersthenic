@@ -1,0 +1,17 @@
+node_modules
+web/dist
+kern/test
+test
+ergebnis
+werkzeuge
+.github
+*.md
+!NENNUNGEN.md
+tsconfig.json
+docs
+.git
+.gitignore
+*.dump
+db_passwort.txt
+geheim_schluessel.txt
+oidc_secret.txt
